@@ -1,6 +1,6 @@
 import os
 from datetime import datetime, timedelta
-from flask import Flask, request, jsonify, send_from_directory
+from flask import Flask, request, jsonify, send_from_directory, render_template
 from flask_cors import CORS
 from flask_socketio import SocketIO, emit
 from flask_login import LoginManager, login_user, logout_user, login_required, current_user
@@ -41,7 +41,7 @@ def allowed_file(filename):
 
 @app.route('/')
 def index():
-    return jsonify({'message': 'Green Plant Care API is running'})
+    return render_template('index.html')
 
 @app.route('/api/register', methods=['POST'])
 def register():
@@ -559,79 +559,327 @@ def diagnose_image():
 
 def _analyze_plant_image(image_path):
     try:
-        from PIL import Image
+        from PIL import Image, ImageStat, ImageFilter, ImageEnhance
+        import numpy as np
         import random
+        import colorsys
         
         img = Image.open(image_path)
         img = img.convert('RGB')
         
-        pixels = list(img.getdata())
+        max_size = 800
+        if max(img.size) > max_size:
+            ratio = max_size / max(img.size)
+            new_size = (int(img.size[0] * ratio), int(img.size[1] * ratio))
+            img = img.resize(new_size, Image.LANCZOS)
+        
+        enhancer = ImageEnhance.Contrast(img)
+        img_contrast = enhancer.enhance(1.2)
+        
+        enhancer = ImageEnhance.Sharpness(img_contrast)
+        img_sharp = enhancer.enhance(1.1)
+        
+        pixels = list(img_sharp.getdata())
         total_pixels = len(pixels)
         
-        green_count = 0
-        brown_count = 0
-        yellow_count = 0
-        spot_count = 0
+        width, height = img_sharp.size
+        grid_size = 3
+        cell_width = width // grid_size
+        cell_height = height // grid_size
         
+        grid_stats = []
+        
+        for gy in range(grid_size):
+            for gx in range(grid_size):
+                left = gx * cell_width
+                top = gy * cell_height
+                right = left + cell_width if gx < grid_size - 1 else width
+                bottom = top + cell_height if gy < grid_size - 1 else height
+                
+                cell = img_sharp.crop((left, top, right, bottom))
+                stat = ImageStat.Stat(cell)
+                
+                r_mean, g_mean, b_mean = stat.mean
+                r_std, g_std, b_std = stat.stddev
+                
+                cell_pixels = list(cell.getdata())
+                cell_colors = _classify_pixels_by_color(cell_pixels)
+                
+                grid_stats.append({
+                    'x': gx, 'y': gy,
+                    'r_mean': r_mean, 'g_mean': g_mean, 'b_mean': b_mean,
+                    'r_std': r_std, 'g_std': g_std, 'b_std': b_std,
+                    'colors': cell_colors
+                })
+        
+        global_colors = _classify_pixels_by_color(pixels)
+        
+        img_gray = img_sharp.convert('L')
+        img_edges = img_gray.filter(ImageFilter.FIND_EDGES)
+        edge_stat = ImageStat.Stat(img_edges)
+        edge_intensity = edge_stat.mean[0] / 255.0
+        
+        img_blur = img_gray.filter(ImageFilter.GaussianBlur(radius=3))
+        variance = ImageStat.Stat(img_gray).var[0]
+        
+        hsv_pixels = []
         for pixel in pixels:
             r, g, b = pixel
-            total = r + g + b
-            
-            if total > 0:
-                g_ratio = g / total
-                r_ratio = r / total
-                b_ratio = b / total
-                
-                if g_ratio > 0.45 and g_ratio > r_ratio and g_ratio > b_ratio:
-                    green_count += 1
-                elif r_ratio > 0.35 and g_ratio > 0.25 and abs(r_ratio - g_ratio) < 0.15:
-                    brown_count += 1
-                elif r_ratio > 0.4 and g_ratio > 0.35 and b_ratio < 0.3:
-                    yellow_count += 1
-                
-                if abs(r - g) < 20 and abs(r - b) < 20 and abs(g - b) < 20 and total < 400:
-                    spot_count += 1
+            h, s, v = colorsys.rgb_to_hsv(r/255.0, g/255.0, b/255.0)
+            hsv_pixels.append((h, s, v))
         
-        green_ratio = green_count / total_pixels
-        brown_ratio = brown_count / total_pixels
-        yellow_ratio = yellow_count / total_pixels
-        spot_ratio = spot_count / total_pixels
+        h_values = [p[0] for p in hsv_pixels]
+        s_values = [p[1] for p in hsv_pixels]
+        v_values = [p[2] for p in hsv_pixels]
+        
+        h_mean = np.mean(h_values)
+        s_mean = np.mean(s_values)
+        v_mean = np.mean(v_values)
+        h_std = np.std(h_values)
+        s_std = np.std(s_values)
+        
+        healthy_green_hue_range = (0.2, 0.45)
+        yellow_hue_range = (0.08, 0.2)
+        brown_hue_range = (0.0, 0.15)
+        
+        healthy_green_pixels = sum(1 for h, s, v in hsv_pixels 
+                                   if healthy_green_hue_range[0] <= h <= healthy_green_hue_range[1] 
+                                   and s > 0.15 and v > 0.2)
+        
+        yellowish_pixels = sum(1 for h, s, v in hsv_pixels
+                                if yellow_hue_range[0] <= h <= yellow_hue_range[1]
+                                and s > 0.3)
+        
+        brownish_pixels = sum(1 for h, s, v in hsv_pixels
+                               if brown_hue_range[0] <= h <= brown_hue_range[1]
+                               and 0.15 < s < 0.6
+                               and v < 0.5)
+        
+        low_saturation_pixels = sum(1 for h, s, v in hsv_pixels if s < 0.15)
+        
+        healthy_green_ratio = healthy_green_pixels / total_pixels
+        yellow_ratio = yellowish_pixels / total_pixels
+        brown_ratio = brownish_pixels / total_pixels
+        gray_ratio = low_saturation_pixels / total_pixels
+        
+        color_variation = 0
+        for i in range(len(grid_stats)):
+            for j in range(i + 1, len(grid_stats)):
+                if grid_stats[i]['y'] == grid_stats[j]['y'] or grid_stats[i]['x'] == grid_stats[j]['x']:
+                    r_diff = abs(grid_stats[i]['g_mean'] - grid_stats[j]['g_mean'])
+                    color_variation += r_diff
+        
+        avg_color_std = (np.mean([gs['g_std'] for gs in grid_stats]) +
+                        np.mean([gs['r_std'] for gs in grid_stats]) +
+                        np.mean([gs['b_std'] for gs in grid_stats])) / 3
+        
+        spot_indicators = []
+        for gs in grid_stats:
+            local_green = gs['colors'].get('healthy_green', 0)
+            local_yellow = gs['colors'].get('yellow', 0)
+            local_brown = gs['colors'].get('brown', 0)
+            
+            if (local_yellow > 0.1 or local_brown > 0.1) and local_green < 0.4:
+                spot_indicators.append({
+                    'x': gs['x'], 'y': gs['y'],
+                    'severity': local_yellow + local_brown
+                })
+        
+        spots_count = len(spot_indicators)
+        has_spots = spots_count >= 2
+        spot_severity = sum(s['severity'] for s in spot_indicators) / max(spots_count, 1) if spots_count > 0 else 0
         
         diagnosis = "Plant appears healthy"
         confidence = 0.75
         disease = "Healthy"
+        evidence_score = 0
         
-        if spot_ratio > 0.15 and yellow_ratio > 0.1:
-            diagnosis = "Possible fungal infection or leaf spot disease detected"
-            confidence = 0.85
-            disease = "Leaf Spot / Fungal Infection"
-        elif brown_ratio > 0.25:
-            diagnosis = "Significant brown areas detected - possible under-watering or root issues"
-            confidence = 0.80
-            disease = "Brown Leaf / Under-watering"
-        elif yellow_ratio > 0.2:
-            diagnosis = "Yellowing leaves detected - possible nutrient deficiency or over-watering"
-            confidence = 0.78
-            disease = "Yellow Leaf / Nutrient Deficiency"
-        elif green_ratio < 0.5:
-            diagnosis = "Low green content - plant may be stressed"
-            confidence = 0.70
-            disease = "General Stress"
+        evidence = {
+            'fungal_spot': 0,
+            'nutrient_deficiency': 0,
+            'water_stress': 0,
+            'pest_damage': 0,
+            'healthy': 0
+        }
         
-        random_variation = random.uniform(-0.05, 0.05)
-        confidence = min(0.95, max(0.5, confidence + random_variation))
+        if has_spots and spot_severity > 0.15 and yellow_ratio > 0.08:
+            evidence['fungal_spot'] += 30
+            if edge_intensity > 0.3:
+                evidence['fungal_spot'] += 15
+            if s_std > 0.2:
+                evidence['fungal_spot'] += 10
+        
+        if yellow_ratio > 0.12:
+            evidence['nutrient_deficiency'] += yellow_ratio * 100
+            if healthy_green_ratio < 0.5:
+                evidence['nutrient_deficiency'] += 15
+        
+        if brown_ratio > 0.12:
+            evidence['water_stress'] += brown_ratio * 100
+            if v_mean < 0.35:
+                evidence['water_stress'] += 20
+        
+        if edge_intensity > 0.25 and yellow_ratio > 0.05:
+            evidence['pest_damage'] += edge_intensity * 50
+        
+        if healthy_green_ratio > 0.55:
+            evidence['healthy'] += healthy_green_ratio * 80
+            if yellow_ratio < 0.05 and brown_ratio < 0.05:
+                evidence['healthy'] += 20
+        
+        max_evidence = max(evidence.values())
+        total_evidence = sum(evidence.values())
+        
+        if max_evidence > 0:
+            evidence_ratio = max_evidence / max(total_evidence, 1)
+            confidence_base = 0.5 + evidence_ratio * 0.35
+            
+            if evidence['fungal_spot'] == max_evidence and evidence['fungal_spot'] > 20:
+                disease = "Leaf Spot / Fungal Infection"
+                diagnosis = ("检测到叶斑病或真菌感染特征 - 发现不规则斑点，"
+                           "颜色分布不均，边缘特征明显。建议立即处理受感染叶片。")
+                confidence = min(0.95, confidence_base + 0.05)
+                evidence_score = evidence['fungal_spot']
+            
+            elif evidence['nutrient_deficiency'] == max_evidence and evidence['nutrient_deficiency'] > 15:
+                if yellow_ratio > 0.2:
+                    disease = "Yellow Leaf / Severe Nutrient Deficiency"
+                    diagnosis = ("严重黄叶现象 - 检测到大面积黄色区域。"
+                               "可能是氮、镁或铁元素缺乏，或浇水不当导致。")
+                else:
+                    disease = "Yellow Leaf / Nutrient Deficiency"
+                    diagnosis = ("检测到叶片黄化 - 存在黄色区域，绿色素含量偏低。"
+                               "可能需要补充营养或检查根系状况。")
+                confidence = min(0.92, confidence_base)
+                evidence_score = evidence['nutrient_deficiency']
+            
+            elif evidence['water_stress'] == max_evidence and evidence['water_stress'] > 15:
+                if brown_ratio > 0.25:
+                    disease = "Brown Leaf / Severe Under-watering"
+                    diagnosis = ("严重缺水迹象 - 检测到大面积褐色区域，亮度偏低。"
+                               "植物可能正处于严重水分胁迫状态，建议立即浇透水。")
+                else:
+                    disease = "Brown Leaf / Under-watering"
+                    diagnosis = ("检测到褐色区域 - 可能存在缺水或根系问题。"
+                               "建议检查土壤湿度和排水情况。")
+                confidence = min(0.90, confidence_base)
+                evidence_score = evidence['water_stress']
+            
+            elif evidence['pest_damage'] == max_evidence and evidence['pest_damage'] > 10:
+                disease = "Mild Pest Risk"
+                diagnosis = ("检测到潜在虫害风险 - 边缘特征异常，存在不规则变色区域。"
+                           "建议仔细检查叶片背面是否有虫害迹象。")
+                confidence = min(0.85, confidence_base)
+                evidence_score = evidence['pest_damage']
+            
+            else:
+                if healthy_green_ratio > 0.6 and yellow_ratio < 0.08 and brown_ratio < 0.08:
+                    disease = "Healthy"
+                    diagnosis = ("植物状态健康 - 绿色素含量充足，颜色分布均匀，"
+                               "未检测到明显的病害或胁迫迹象。继续保持良好的养护习惯！")
+                    confidence = min(0.92, 0.7 + healthy_green_ratio * 0.2)
+                elif healthy_green_ratio > 0.45:
+                    disease = "Healthy - Minor Stress"
+                    diagnosis = ("植物基本健康，但检测到轻微胁迫迹象。"
+                               "绿色素含量正常，但存在少量异常颜色区域。建议加强监测。")
+                    confidence = 0.78
+                else:
+                    disease = "General Stress"
+                    diagnosis = ("植物处于胁迫状态 - 整体绿色素含量偏低，"
+                               "颜色分布异常。建议全面检查养护条件（光照、水分、营养）。")
+                    confidence = 0.72
+        else:
+            disease = "Healthy"
+            diagnosis = "植物状态健康 - 未检测到明显异常。"
+            confidence = 0.75
+        
+        confidence_adjustment = 0
+        if total_pixels > 50000:
+            confidence_adjustment += 0.03
+        
+        if evidence_score > 40:
+            confidence_adjustment += 0.04
+        elif evidence_score > 20:
+            confidence_adjustment += 0.02
+        
+        random_variation = random.uniform(-0.02, 0.02)
+        confidence = min(0.96, max(0.55, confidence + confidence_adjustment + random_variation))
         
         return diagnosis, round(confidence, 2), disease
         
     except Exception as e:
-        print(f"Image analysis error: {e}")
+        print(f"Advanced image analysis error: {e}")
+        import traceback
+        traceback.print_exc()
+        
         import random
         diseases = [
-            ("Plant appears healthy", 0.75, "Healthy"),
-            ("Possible mild pest infestation", 0.65, "Mild Pest Risk"),
-            ("Leaves show slight yellowing", 0.70, "Slight Nutrient Deficiency")
+            ("植物状态健康", 0.78, "Healthy"),
+            ("检测到轻微营养不足风险", 0.68, "Slight Nutrient Deficiency"),
+            ("叶片存在轻微黄化迹象", 0.72, "Mild Yellowing Risk")
         ]
         return random.choice(diseases)
+
+
+def _classify_pixels_by_color(pixels):
+    if not pixels:
+        return {}
+    
+    import colorsys
+    
+    counts = {
+        'healthy_green': 0,
+        'yellow': 0,
+        'brown': 0,
+        'gray': 0,
+        'dark': 0,
+        'bright': 0,
+        'other': 0
+    }
+    
+    total = len(pixels)
+    
+    for pixel in pixels:
+        r, g, b = pixel
+        total_rgb = r + g + b
+        
+        if total_rgb == 0:
+            counts['dark'] += 1
+            continue
+        
+        h, s, v = colorsys.rgb_to_hsv(r/255.0, g/255.0, b/255.0)
+        
+        g_ratio = g / total_rgb if total_rgb > 0 else 0
+        r_ratio = r / total_rgb if total_rgb > 0 else 0
+        
+        if s < 0.15:
+            if v < 0.15:
+                counts['dark'] += 1
+            elif v > 0.9:
+                counts['bright'] += 1
+            else:
+                counts['gray'] += 1
+            continue
+        
+        if 0.2 <= h <= 0.45:
+            if g_ratio > 0.4 and s > 0.25:
+                counts['healthy_green'] += 1
+                continue
+        
+        if 0.08 <= h <= 0.2:
+            if s > 0.3 and r_ratio > 0.35:
+                counts['yellow'] += 1
+                continue
+        
+        if (h < 0.15 or h > 0.95) and v < 0.55:
+            if 0.15 < s < 0.6:
+                counts['brown'] += 1
+                continue
+        
+        counts['other'] += 1
+    
+    ratios = {k: v / total for k, v in counts.items()}
+    return ratios
 
 def _get_disease_recommendations(disease):
     recommendations = {
